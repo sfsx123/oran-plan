@@ -228,6 +228,31 @@ Selection policy on the same saved candidates (Archer-correct counts):
 Majority voting is worth +1 question on EN and +11/+12 on ZH relative to
 first-candidate selection, measured without re-sampling.
 
+### Clean ablation (review protocol)
+
+Full EN dev (104 questions), single plan, TF-IDF, SQL agent does **not** see the
+original question (except E). D's rules are refined on a cross-database train
+sample (`--icl-exclude-db`), so dev is unseen during refinement.
+
+| condition | planner | guidelines | Archer EX | VA |
+| --- | --- | --- | --- | --- |
+| A | none (direct SQL) | — | 28.85% (30/104) | 97.12% |
+| B | minimal (format only) | none | 24.04% (25/104) | 100% |
+| C | minimal | paper appendix rules | **47.12%** (49/104) | 100% |
+| D | minimal | refined from train failures | 39.42% (41/104) | 99.04% |
+| E | same as C + SQL sees question | paper appendix rules | **48.08%** (50/104) | 98.08% |
+
+- Minimal planning without rules is worse than direct SQL (A→B -4.81 pp).
+- The explicit planner rules are the main driver (B→C **+23.08 pp**).
+- Automatic refinement did not add value (C→D -7.70 pp); with n=104 the SE is
+  ~4.9 pp, so this is suggestive rather than definitive.
+- Showing the original question to the SQL agent gives +0.96 pp (+1 question).
+- Leakage check: cross-database ICL scores **37.5%** (24/64) on the train sample
+  versus 54.69% (35/64) with the old same-database ICL.
+
+Details: `reports/clean-ablation.md`; generated rules:
+`prompts/planner_guidelines.clean.md`.
+
 Held-out study on EN dev / `world_1` (52 questions; guidelines refined on
 `concert_singer`, so `world_1` is not used for refinement), Archer EX:
 

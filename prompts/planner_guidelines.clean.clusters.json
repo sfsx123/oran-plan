@@ -1,0 +1,11 @@
+{
+  "n_failures": 36,
+  "clusters": {
+    "arithmetic": 33,
+    "temporal": 3
+  },
+  "stages": {
+    "planning_or_translation": 36
+  },
+  "output": "/home/liguoshen/my_projects/oran-plan/prompts/planner_guidelines.clean.md"
+}
