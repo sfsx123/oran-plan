@@ -1,0 +1,9 @@
+{
+  "n_failures": 23,
+  "clusters": {
+    "arithmetic": 20,
+    "hypothetical": 1,
+    "temporal": 2
+  },
+  "output": "/home/liguoshen/my_projects/oran-plan/prompts/planner_guidelines.generated.md"
+}

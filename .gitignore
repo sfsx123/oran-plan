@@ -1,0 +1,22 @@
+# Experiment outputs
+/runs/*
+!/runs/RESULTS.md
+/cache/
+/logs/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Data archives and paper
+*.zip
+*.pdf
+
+# Editors / OS
+.DS_Store
+.vscode/
+.idea/

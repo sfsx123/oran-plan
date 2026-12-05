@@ -1,0 +1,12 @@
+{
+  "n_failures": 30,
+  "clusters": {
+    "arithmetic": 23,
+    "entity_linking": 1,
+    "hypothetical": 1,
+    "join": 2,
+    "scope": 1,
+    "temporal": 2
+  },
+  "output": "/home/liguoshen/my_projects/oran-plan/prompts/planner_guidelines.v2.md"
+}
