@@ -14,7 +14,7 @@ DB=${DB:-world_1}
 GEN=${GEN:-planner_guidelines.generated.md}
 BASE=${BASE:-runs/suite}
 WORKERS=${WORKERS:-4}
-EMB_DEVICE=${EMB_DEVICE:-cuda:1}
+EMB_DEVICE=${EMB_DEVICE:-auto}
 LIMIT_ARG=${LIMIT_ARG:-}
 mkdir -p "$BASE" logs
 
@@ -23,7 +23,7 @@ log() { echo "[$(date '+%F %T')] $*" | tee -a logs/suite.log; }
 ensure_server() {
   if curl -fsS "http://127.0.0.1:8013/v1/models" >/dev/null 2>&1; then return 0; fi
   log "model server unreachable; restarting"
-  TARGET_GPU=${TARGET_GPU:-0} timeout 600 bash scripts/start_model.sh >>logs/suite.server.log 2>&1 || true
+  REQUIRED_FREE_MIB=${REQUIRED_FREE_MIB:-60000} timeout 86400 bash scripts/start_model.sh >>logs/suite.server.log 2>&1 || true
   curl -fsS "http://127.0.0.1:8013/v1/models" >/dev/null 2>&1
 }
 

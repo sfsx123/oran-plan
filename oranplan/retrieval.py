@@ -148,12 +148,23 @@ class ICLRetriever:
             namespace or "icl",
         )
 
-    def retrieve(self, query: str, k: int, prefer_db: Optional[str] = None) -> List[Dict[str, Any]]:
+    def retrieve(
+        self,
+        query: str,
+        k: int,
+        prefer_db: Optional[str] = None,
+        exclude_db: Optional[str] = None,
+        exclude_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         if not self.examples:
             return []
         scores = self.index.scores(query)
         order = sorted(range(len(self.examples)), key=lambda i: scores[i], reverse=True)
-        if prefer_db:
+        if exclude_db is not None:
+            order = [i for i in order if self.examples[i].get("db_id") != exclude_db]
+        if exclude_id is not None:
+            order = [i for i in order if self.examples[i].get("id") != exclude_id]
+        if prefer_db and prefer_db != exclude_db:
             same = [i for i in order if self.examples[i].get("db_id") == prefer_db]
             other = [i for i in order if self.examples[i].get("db_id") != prefer_db]
             order = same + other

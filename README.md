@@ -26,6 +26,39 @@ The paper decomposes NL2SQL into `f = f_sql ∘ f_plan`:
 | Diverse plans + majority voting over executions | `oranplan/pipeline.py` |
 | Execution accuracy / validity (EX / VA) | `oranplan/execution.py`, `oranplan/evaluate.py` |
 
+## Review-driven corrections
+
+An external review of the first version identified measurement and leakage
+issues. This version fixes them:
+
+- **Archer EX (Algorithm 1)**: `oranplan/execution.py::archer_results_match`
+  checks the gold SQL's outermost `ORDER BY` (row order required only then),
+  allows consistent column permutations, and falls back to the paper's
+  row/column frequency check for wide results. `reanalyze` re-scores saved
+  predictions without model calls; `ex_archer` is now the primary metric and the
+  legacy positional EX is kept for comparison.
+- **Deduplication**: summaries deduplicate by question id (last record wins), and
+  `--resume` retries records whose `selection` is `error`.
+- **Failure export uses the winner's plan**: records store `selected_plan` and
+  `selected_index`, so `export-failures` pairs the plan behind the selected SQL
+  (not always `plans[0]`) and annotates a `failure_stage`
+  (`invalid_sql`, `scoring_only`, `selection`, `planning_or_translation`).
+- **No ICL answer leakage on train**: `--icl-exclude-db` removes all same-database
+  examples (the current id is always excluded), so train-sample failures are
+  collected under a genuinely cross-database condition.
+- **Clean A/B/C/D ablation**: `--mode direct` (direct SQL), `--no-use-guidelines`,
+  `--no-use-entity-linking`, `--no-sql-include-question`, and
+  `--planner-guidelines` build the four conditions with one plan and one
+  generation budget. `scripts/run_clean_experiments.sh` runs them.
+- **Selection-policy re-analysis**: `reanalyze` also compares majority voting
+  with "first candidate" and "first valid candidate" on the *same* saved
+  candidates.
+- **Language policy**: the planner prompt now explicitly requires English plans
+  even for Chinese questions.
+- **GPU wait**: `scripts/start_model.sh` polls `nvidia-smi` and waits until a GPU
+  has `REQUIRED_FREE_MIB` (default 60 GiB) free. Embedding device `auto` picks a
+  free GPU or falls back to CPU on OOM.
+
 ## Data
 
 Archer: 414 train + 104 dev questions per language (EN/ZH) and 10 SQLite
@@ -60,6 +93,13 @@ python3 -m oranplan run --lang en --split dev --limit 5 --workers 2
 
 # 4. Full English + Chinese dev
 bash scripts/run_experiment.sh                 # LANGS="en zh" SPLIT=dev
+
+# 5. Archer EX re-scoring of saved predictions (no GPU)
+python3 -m oranplan reanalyze \
+  --predictions runs/en-dev/predictions.jsonl --output-dir runs/en-dev/reanalysis
+
+# 6. Clean A/B/C/D ablation (waits for GPU memory before starting the model)
+bash scripts/run_clean_experiments.sh
 ```
 
 Outputs go to `runs/<lang>-<split>/`:
@@ -116,17 +156,24 @@ Useful selectors:
 Experiment drivers:
 
 ```bash
-bash scripts/run_suite.sh        # retrieval/voting/temperature matrix (world_1)
-bash scripts/run_post_suite.sh   # embedding-only + diverse-train meta-prompting
-python3 scripts/summarize_runs.py  # writes runs/RESULTS.md
+bash scripts/run_clean_experiments.sh  # Archer re-score + clean A/B/C/D (waits for GPU)
+bash scripts/run_suite.sh              # retrieval/voting/temperature matrix (world_1)
+bash scripts/run_post_suite.sh         # embedding-only + diverse-train meta-prompting
+python3 -m oranplan reanalyze --predictions <pred.jsonl> --output-dir <dir>
+python3 scripts/summarize_runs.py      # writes runs/RESULTS.md
 ```
 
 ## Metrics
 
-- **VA**: fraction of questions whose selected SQL executes without error.
-- **EX**: fraction whose selected SQL result matches the gold SQL result
-  (order-insensitive multiset with numeric tolerance). `ex_ordered` is also
-  reported for diagnostics.
+- **Archer EX** (primary): execution match following Archer Algorithm 1. If the
+  gold SQL has an outermost `ORDER BY`, row order must match; otherwise rows are
+  compared as a multiset. Column permutations are allowed in both cases.
+- **Legacy positional EX**: the previous order-insensitive, column-positional
+  comparison (kept for continuity).
+- **Ordered positional EX**: strict row order and column position (diagnostic).
+- **VA**: fraction of selected SQL statements that execute without error.
+- `reanalyze` also reports flips between legacy and Archer EX and compares
+  first-any / first-valid / majority-vote selection on the same candidates.
 
 ## Feedback-guided meta-prompting loop
 
@@ -158,17 +205,33 @@ multilingual entity-variant strategy.
 
 ## Reproduction results (this machine)
 
-Local `Qwen3.8-27B`, 16k context, thinking disabled. Full public dev splits:
+Local `Qwen3.8-27B`, 16k context, thinking disabled. Full public dev splits,
+re-scored offline with Archer Algorithm 1 (no model calls):
 
-| split | n | EX % | VA % |
-| --- | --- | --- | --- |
-| EN dev | 104 | 52.88 | 99.04 |
-| ZH dev | 104 | 48.08 | 100.0 |
+| split | n | Archer EX | legacy EX | VA |
+| --- | --- | --- | --- | --- |
+| EN dev | 104 | **53.85%** (56/104) | 52.88% | 99.04% |
+| ZH dev | 104 | **51.92%** (54/104) | 48.08% | 100% |
+
+Archer EX differs from the legacy metric by 1 question (EN) and 4 questions
+(ZH); all flips are cases where Archer's column-permutation rule accepts an
+otherwise-correct result. See `reports/en-dev-archer.md` and
+`reports/zh-dev-archer.md`.
+
+Selection policy on the same saved candidates (Archer-correct counts):
+
+| split | n | majority vote | first candidate | first valid |
+| --- | --- | --- | --- | --- |
+| EN | 104 | 56 | 55 | 56 |
+| ZH | 104 | 54 | 42 | 43 |
+
+Majority voting is worth +1 question on EN and +11/+12 on ZH relative to
+first-candidate selection, measured without re-sampling.
 
 Held-out study on EN dev / `world_1` (52 questions; guidelines refined on
-`concert_singer`, so `world_1` is not used for refinement):
+`concert_singer`, so `world_1` is not used for refinement), Archer EX:
 
-| variant | retrieval | guidelines | plans | temp | EX % |
+| variant | retrieval | guidelines | plans | temp | Archer EX % |
 | --- | --- | --- | --- | --- | --- |
 | baseline | tfidf | seeded | 3 | 0.7 | **50.00** |
 | meta-refine v1 | tfidf | from concert_singer | 3 | 0.7 | 42.31 |
@@ -181,18 +244,23 @@ Held-out study on EN dev / `world_1` (52 questions; guidelines refined on
 
 Observations:
 
-- **Plan diversification / majority voting** gives the clearest gain here:
-  `n=1` 44.23 -> `n=3` 48.08 (+3.85 pp). `n=5` does not improve over `n=3`,
-  and raising planner temperature to 1.0 hurts.
+- **Majority voting** is the clearest gain and is confirmed offline on the same
+  candidates (no re-sampling): +1 EN, +11 ZH over first-candidate.
 - **Embedding retrieval is neutral on Archer** because its schemas are tiny
   (3-13 tables); with `top_k_tables >= #tables` the schema retriever returns
-  everything, so only the ICL example selection changes.
+  everything, so only ICL example selection changes.
 - **Meta-prompting is sensitive**: guidelines distilled from one database
-  (`concert_singer`) overfit and hurt another domain (`world_1`). Distilling
-  from diverse train databases (8 per DB over 8 DBs) removed the regression but
-  did not beat the baseline.
-- With only 52 questions, one question is ~1.9 pp; treat small differences as
-  noise (binomial SE ~7 pp).
+  (`concert_singer`) overfit another domain (`world_1`); diverse train failures
+  removed the regression but did not beat the baseline. The clean v3
+  cross-database loop and the A/B/C/D ablation are wired in
+  `scripts/run_clean_experiments.sh` and write to `runs/clean/`.
+- With 52 questions one question is ~1.9 pp; treat small differences as noise
+  (binomial SE ~7 pp).
+
+Note on the first version's training sample: it retrieved the current question
+itself as the top-1 ICL example (64/64) because the train ICL index included the
+same database. `--icl-exclude-db` fixes this; results from the old
+`runs/post/train-sample-perdb8-n1` are therefore not directly comparable.
 
 ## Faithfulness notes / known limitations
 
@@ -208,13 +276,18 @@ Observations:
   split). The released data here contains 10 databases (8 train + 2 dev) rather
   than the paper's 20.
 - **SQL agent input**: the paper feeds the plan (and schema/ICL) to the SQL
-  agent. This implementation also includes the original question as reference
-  (`sql_include_question: true`); set it to `false` for the stricter paper
-  setting.
+  agent. The default here also includes the original question as reference
+  (`sql_include_question: true`); the clean A/B/C/D ablation sets it to `false`
+  so the comparison matches the paper's `(plan, schema) -> SQL` formulation.
+- **Archer scorer version**: `archer_results_match` implements Algorithm 1 from
+  the Archer paper appendix. The exact scorer used by the 2025 blind-test server
+  is not public, so the re-scored numbers may still differ slightly from the
+  official leaderboard.
 - **Guideline leakage**: `prompts/planner_guidelines.md` is seeded with generic
   rules. When running the meta-prompting loop, derive guidelines on a held-out
   set that is disjoint from the split you report numbers on; otherwise the
-  refinement leaks into the evaluation.
+  refinement leaks into the evaluation. `scripts/run_clean_experiments.sh`
+  refines on train (cross-database ICL) and evaluates on dev.
 - **Majority voting** groups candidates by normalized execution result and
   picks the largest group; ties break by generation order.
 - **Prompt budget**: prompts are trimmed (drop ICL examples, then sample rows)

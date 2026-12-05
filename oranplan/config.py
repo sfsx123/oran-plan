@@ -30,10 +30,15 @@ DEFAULTS: Dict[str, Any] = {
     "data_dir": PROJECT_ROOT,
     "database_subdir": "database",
     "prompt_dir": "prompts",
+    "mode": "pipeline",
     "planner_system": "planner_system.txt",
     "planner_guidelines": "planner_guidelines.md",
     "entity_linking": "entity_linking.md",
     "sql_agent_system": "sql_agent_system.txt",
+    "sql_direct_system": "sql_direct_system.txt",
+    "use_guidelines": True,
+    "use_entity_linking": True,
+    "icl_exclude_db": False,
     "sql_include_question": True,
     "execution_timeout": 30,
     "workers": 4,
@@ -46,6 +51,8 @@ DEFAULTS: Dict[str, Any] = {
     "embedding_batch_size": 32,
     "embedding_max_length": 512,
     "embedding_cache_dir": "cache/embeddings",
+    "max_tokens_guidelines": 1800,
+    "meta_max_items_per_cluster": 12,
 }
 
 

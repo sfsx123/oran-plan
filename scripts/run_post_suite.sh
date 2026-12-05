@@ -9,7 +9,7 @@ SYS_PY=${SYS_PY:-python3}
 EMB_PY=${EMB_PY:-/data/share/conda_envs/vllm/bin/python}
 BASE=${BASE:-runs/post}
 WORKERS=${WORKERS:-4}
-EMB_DEVICE=${EMB_DEVICE:-cuda:1}
+EMB_DEVICE=${EMB_DEVICE:-auto}
 mkdir -p "$BASE" logs
 
 log() { echo "[$(date '+%F %T')] $*" | tee -a logs/post_suite.log; }
@@ -17,7 +17,7 @@ log() { echo "[$(date '+%F %T')] $*" | tee -a logs/post_suite.log; }
 ensure_server() {
   if curl -fsS "http://127.0.0.1:8013/v1/models" >/dev/null 2>&1; then return 0; fi
   log "model server unreachable; restarting"
-  TARGET_GPU=${TARGET_GPU:-0} timeout 600 bash scripts/start_model.sh >>logs/post_suite.server.log 2>&1 || true
+  REQUIRED_FREE_MIB=${REQUIRED_FREE_MIB:-60000} timeout 86400 bash scripts/start_model.sh >>logs/post_suite.server.log 2>&1 || true
   curl -fsS "http://127.0.0.1:8013/v1/models" >/dev/null 2>&1
 }
 

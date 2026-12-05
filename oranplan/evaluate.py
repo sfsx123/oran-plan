@@ -6,7 +6,18 @@ import json
 from typing import Any, Dict, Iterable, List
 
 from .data import db_path
-from .execution import ExecResult, execute, results_match
+from .execution import ExecResult, archer_results_match, execute, results_match
+
+
+def dedupe_records(records: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep the last record per question id (resume can append retries)."""
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for record in records:
+        key = record.get("id")
+        if key is None:
+            continue
+        by_id[key] = record
+    return sorted(by_id.values(), key=lambda r: r.get("id", ""))
 
 
 def score_record(
@@ -23,6 +34,9 @@ def score_record(
         "va": bool(pred.ok),
         "ex": bool(results_match(gold, pred, ordered=False)),
         "ex_ordered": bool(results_match(gold, pred, ordered=True)),
+        "ex_archer": bool(
+            archer_results_match(gold, pred, record.get("gold_sql", ""))
+        ),
         "gold_ok": bool(gold.ok),
         "pred_error": pred.error,
         "gold_error": gold.error,
@@ -31,7 +45,7 @@ def score_record(
 
 
 def _bucket() -> Dict[str, int]:
-    return {"n": 0, "ex": 0, "ex_ordered": 0, "va": 0}
+    return {"n": 0, "ex": 0, "ex_ordered": 0, "ex_archer": 0, "va": 0}
 
 
 def _add(bucket: Dict[str, int], record: Dict[str, Any]) -> None:
@@ -39,6 +53,8 @@ def _add(bucket: Dict[str, int], record: Dict[str, Any]) -> None:
     ex = record.get("exec", {})
     bucket["ex"] += int(bool(ex.get("ex")))
     bucket["ex_ordered"] += int(bool(ex.get("ex_ordered")))
+    # Legacy runs predate ex_archer; fall back to the positional EX.
+    bucket["ex_archer"] += int(bool(ex.get("ex_archer", ex.get("ex"))))
     bucket["va"] += int(bool(ex.get("va")))
 
 
@@ -49,13 +65,15 @@ def _finalize(bucket: Dict[str, int]) -> Dict[str, Any]:
         "ex": round(100.0 * bucket["ex"] / n, 2),
         "ex_count": bucket["ex"],
         "ex_ordered": round(100.0 * bucket["ex_ordered"] / n, 2),
+        "ex_archer": round(100.0 * bucket["ex_archer"] / n, 2),
+        "ex_archer_count": bucket["ex_archer"],
         "va": round(100.0 * bucket["va"] / n, 2),
         "va_count": bucket["va"],
     }
 
 
 def summarize(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
-    records = list(records)
+    records = dedupe_records(records)
     overall = _bucket()
     by_lang: Dict[str, Dict[str, int]] = {}
     by_db: Dict[str, Dict[str, int]] = {}
@@ -95,5 +113,7 @@ def evaluate_file(
     database_subdir: str = "database",
     timeout: float = 30.0,
 ) -> Dict[str, Any]:
-    records = [score_record(r, data_dir, database_subdir, timeout) for r in load_jsonl(predictions)]
+    records = dedupe_records(
+        score_record(r, data_dir, database_subdir, timeout) for r in load_jsonl(predictions)
+    )
     return {"records": records, "metrics": summarize(records)}

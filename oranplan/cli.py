@@ -12,6 +12,7 @@ from .data import db_path, prepare_archer
 from .evaluate import evaluate_file, write_json
 from .meta_prompt import export_failures, refine
 from .pipeline import run
+from .reanalysis import reanalyze_file
 from .schema import SchemaCatalog
 
 
@@ -40,6 +41,14 @@ def _overrides(args: argparse.Namespace) -> Dict[str, Any]:
         "embedding_device",
         "embedding_cache_dir",
         "planner_guidelines",
+        "planner_system",
+        "mode",
+        "use_guidelines",
+        "use_entity_linking",
+        "sql_include_question",
+        "icl_exclude_db",
+        "max_tokens_guidelines",
+        "meta_max_items_per_cluster",
     ]
     out = {}
     for key in keys:
@@ -92,8 +101,25 @@ def cmd_meta_refine(args: argparse.Namespace) -> None:
 
 
 def cmd_export_failures(args: argparse.Namespace) -> None:
-    count = export_failures(args.predictions, args.output, mode=args.mode, db=args.db)
+    stages = None
+    if args.stages:
+        stages = [s.strip() for s in args.stages.split(",") if s.strip()]
+    count = export_failures(
+        args.predictions, args.output, mode=args.mode, db=args.db, stages=stages
+    )
     print(json.dumps({"failures": count, "output": os.path.abspath(args.output)}, indent=2))
+
+
+def cmd_reanalyze(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config, _overrides(args))
+    summary = reanalyze_file(
+        args.predictions,
+        cfg["data_dir"],
+        args.output_dir,
+        cfg.get("database_subdir", "database"),
+        cfg.get("execution_timeout", 30),
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 
 def cmd_schema(args: argparse.Namespace) -> None:
@@ -144,6 +170,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--embedding-device", default=None)
     p_run.add_argument("--embedding-cache-dir", default=None)
     p_run.add_argument("--planner-guidelines", default=None)
+    p_run.add_argument("--planner-system", default=None)
+    p_run.add_argument("--mode", choices=["pipeline", "direct"], default=None)
+    p_run.add_argument("--use-guidelines", action=argparse.BooleanOptionalAction, default=None)
+    p_run.add_argument(
+        "--use-entity-linking", action=argparse.BooleanOptionalAction, default=None
+    )
+    p_run.add_argument(
+        "--sql-include-question", action=argparse.BooleanOptionalAction, default=None
+    )
+    p_run.add_argument(
+        "--icl-exclude-db", action=argparse.BooleanOptionalAction, default=None
+    )
     p_run.add_argument("--no-majority-vote", dest="majority_vote", action="store_false", default=None)
     p_run.set_defaults(func=cmd_run)
 
@@ -158,6 +196,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_meta.add_argument("--failures", required=True)
     p_meta.add_argument("--output", required=True)
     p_meta.add_argument("--existing", default=None)
+    p_meta.add_argument(
+        "--max-items-per-cluster",
+        dest="meta_max_items_per_cluster",
+        type=int,
+        default=None,
+    )
+    p_meta.add_argument("--max-tokens-guidelines", type=int, default=None)
     p_meta.set_defaults(func=cmd_meta_refine)
 
     p_fail = sub.add_parser("export-failures", help="build failures.jsonl from predictions")
@@ -165,7 +210,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_fail.add_argument("--output", required=True)
     p_fail.add_argument("--mode", choices=["ex", "va", "all"], default="ex")
     p_fail.add_argument("--db", default=None)
+    p_fail.add_argument("--stages", default=None, help="comma-separated failure stages")
     p_fail.set_defaults(func=cmd_export_failures)
+
+    p_re = sub.add_parser("reanalyze", help="re-score saved predictions with Archer EX")
+    _common(p_re)
+    p_re.add_argument("--predictions", required=True)
+    p_re.add_argument("--output-dir", required=True)
+    p_re.set_defaults(func=cmd_reanalyze)
 
     p_schema = sub.add_parser("schema", help="print a database schema")
     _common(p_schema)

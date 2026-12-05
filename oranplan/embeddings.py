@@ -16,6 +16,25 @@ from typing import Dict, List, Optional, Sequence
 import numpy as np
 
 
+def _pick_device(torch, min_free_bytes: int = 4 * 1024**3) -> str:
+    """Pick the CUDA device with the most free memory, else CPU."""
+    if not torch.cuda.is_available():
+        return "cpu"
+    best = None
+    best_free = 0
+    for index in range(torch.cuda.device_count()):
+        try:
+            free, _total = torch.cuda.mem_get_info(index)
+        except Exception:  # noqa: BLE001
+            continue
+        if free > best_free:
+            best_free = free
+            best = index
+    if best is not None and best_free >= min_free_bytes:
+        return f"cuda:{best}"
+    return "cpu"
+
+
 class LocalEmbedder:
     def __init__(
         self,
@@ -43,6 +62,8 @@ class LocalEmbedder:
             pool_cfg.get("pooling_mode_mean_tokens")
         )
 
+        if device == "auto":
+            device = _pick_device(torch)
         if device.startswith("cuda") and not torch.cuda.is_available():
             device = "cpu"
         self.device = device
@@ -97,7 +118,7 @@ class LocalEmbedder:
             vectors=np.stack(list(table.values())).astype(np.float32),
         )
 
-    def _forward(self, texts: Sequence[str]) -> np.ndarray:
+    def _forward_on(self, device: str, texts: Sequence[str]) -> np.ndarray:
         import torch
 
         vectors: List[np.ndarray] = []
@@ -111,7 +132,7 @@ class LocalEmbedder:
                     max_length=self.max_length,
                     return_tensors="pt",
                 )
-                enc = {k: v.to(self.device) for k, v in enc.items()}
+                enc = {k: v.to(device) for k, v in enc.items()}
                 output = self.model(**enc)
                 last = output.last_hidden_state
                 if self.cls_pool:
@@ -124,6 +145,16 @@ class LocalEmbedder:
         if not vectors:
             return np.zeros((0, self.dim), dtype=np.float32)
         return np.concatenate(vectors, axis=0)
+
+    def _forward(self, texts: Sequence[str]) -> np.ndarray:
+        try:
+            return self._forward_on(self.device, texts)
+        except Exception as exc:  # noqa: BLE001 - CUDA OOM fallback
+            if self.device != "cpu" and "out of memory" in str(exc).lower():
+                self.model.to("cpu")
+                self.device = "cpu"
+                return self._forward_on("cpu", texts)
+            raise
 
     def encode(self, texts: Sequence[str], namespace: Optional[str] = None) -> np.ndarray:
         texts = list(texts)

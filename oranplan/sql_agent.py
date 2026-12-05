@@ -47,3 +47,19 @@ class SQLAgent:
             max_tokens=self.cfg["max_tokens_sql"],
         )
         return extract_sql(contents[0])
+
+    def generate_direct(self, system: str, question: str) -> str:
+        """Direct text-to-SQL baseline: no intermediate plan."""
+        messages = [
+            {"role": "system", "content": system},
+            {
+                "role": "user",
+                "content": f"Question:\n{question}\n\nWrite the SQLite SQL query now.",
+            },
+        ]
+        contents = self.client.chat(
+            messages,
+            temperature=self.cfg["temperature_sql"],
+            max_tokens=self.cfg["max_tokens_sql"],
+        )
+        return extract_sql(contents[0])

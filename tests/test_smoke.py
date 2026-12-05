@@ -7,7 +7,14 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from oranplan.execution import execute, results_match  # noqa: E402
+from oranplan.evaluate import dedupe_records  # noqa: E402
+from oranplan.execution import (  # noqa: E402
+    ExecResult,
+    archer_results_match,
+    execute,
+    has_outer_order_by,
+    results_match,
+)
 from oranplan.meta_prompt import classify, cluster  # noqa: E402
 from oranplan.retrieval import ICLRetriever, SchemaRetriever  # noqa: E402
 from oranplan.schema import introspect  # noqa: E402
@@ -63,6 +70,45 @@ class SmokeTest(unittest.TestCase):
         retriever = ICLRetriever(examples)
         got = retriever.retrieve("number of singers", 1)
         self.assertEqual(got[0]["id"], "a")
+
+    def test_outer_order_by(self):
+        self.assertTrue(has_outer_order_by("SELECT a FROM t ORDER BY a"))
+        self.assertTrue(has_outer_order_by("WITH x AS (SELECT 1) SELECT * FROM x ORDER BY 1"))
+        self.assertFalse(
+            has_outer_order_by("SELECT a FROM (SELECT a FROM t ORDER BY a) LIMIT 1")
+        )
+        self.assertFalse(
+            has_outer_order_by(
+                "SELECT row_number() OVER (ORDER BY a) FROM t"
+            )
+        )
+        self.assertFalse(has_outer_order_by("SELECT 'ORDER BY' AS x FROM t"))
+
+    def test_archer_ex(self):
+        gold = ExecResult(ok=True, columns=["city", "pop"], rows=[("a", 1), ("b", 2)])
+        # no ORDER BY: rows and columns are free
+        swapped_cols = ExecResult(ok=True, columns=["pop", "city"], rows=[(1, "a"), (2, "b")])
+        reordered = ExecResult(ok=True, columns=["city", "pop"], rows=[("b", 2), ("a", 1)])
+        self.assertTrue(archer_results_match(gold, swapped_cols, "SELECT city, pop FROM t"))
+        self.assertTrue(archer_results_match(gold, reordered, "SELECT city, pop FROM t"))
+        # ORDER BY: row order matters, column permutation still allowed
+        ordered_gold = ExecResult(
+            ok=True, columns=["city", "pop"], rows=[("a", 1), ("b", 2)]
+        )
+        reversed_rows = ExecResult(ok=True, columns=["city", "pop"], rows=[("b", 2), ("a", 1)])
+        ordered_swapped = ExecResult(ok=True, columns=["pop", "city"], rows=[(1, "a"), (2, "b")])
+        sql = "SELECT city, pop FROM t ORDER BY pop"
+        self.assertFalse(archer_results_match(ordered_gold, reversed_rows, sql))
+        self.assertTrue(archer_results_match(ordered_gold, ordered_swapped, sql))
+        # wrong row/column count
+        wrong = ExecResult(ok=True, columns=["city"], rows=[("a",), ("b",)])
+        self.assertFalse(archer_results_match(gold, wrong, "SELECT city FROM t"))
+
+    def test_dedupe(self):
+        rows = [{"id": "a", "v": 1}, {"id": "b", "v": 2}, {"id": "a", "v": 3}]
+        out = dedupe_records(rows)
+        self.assertEqual([r["id"] for r in out], ["a", "b"])
+        self.assertEqual(out[0]["v"], 3)
 
     def test_meta_cluster(self):
         records = [

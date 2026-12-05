@@ -8,10 +8,12 @@ meta-prompting loop (`python -m oranplan meta-refine`).
 
 - When sums, averages, percentages, or totals are needed, break the task into
   steps: compute the per-row value first, then aggregate with SUM/AVG/COUNT.
-- Percentages must be stated as the formula `percentage = 100.0 * part / total`.
-- Guardrail: force floating-point division (use `100.0`, not `100`).
-- If the question asks for a rate, ratio, or percentage, the output may remain
-  a float/decimal.
+- Percentages (a share of a whole) must use `percentage = 100.0 * part / total`.
+- Rates such as "per hour", "per mile", "per person", or a plain ratio of A to B
+  must use `part / total` **without** multiplying by 100.
+- Guardrail: force floating-point division (use `100.0` or `* 1.0`, not integer
+  division).
+- Rates, ratios, and percentages may be returned as floats/decimals.
 
 ## Hypotheticals and counterfactuals
 

@@ -13,11 +13,23 @@ from typing import Any, Dict, List, Optional
 
 from .config import read_prompt
 from .data import db_path, load_split
-from .evaluate import summarize, write_json
-from .execution import ExecResult, execute, result_signature, results_match
+from .evaluate import dedupe_records, summarize, write_json
+from .execution import (
+    ExecResult,
+    archer_results_match,
+    execute,
+    has_outer_order_by,
+    result_signature,
+    results_match,
+)
 from .llm import LLMClient
 from .planner import Planner
-from .prompts import compose_planner_system, compose_sql_system, format_icl
+from .prompts import (
+    compose_planner_system,
+    compose_sql_direct_system,
+    compose_sql_system,
+    format_icl,
+)
 from .retrieval import ICLRetriever, SchemaRetriever
 from .schema import SchemaCatalog
 from .sql_agent import SQLAgent
@@ -42,6 +54,8 @@ class Runner:
         self.client = LLMClient(cfg)
         self.planner = Planner(cfg, self.client)
         self.sql_agent = SQLAgent(cfg, self.client)
+        self.mode = cfg.get("mode", "pipeline")
+        self.icl_exclude_db = cfg.get("icl_exclude_db", False)
         self.catalog = SchemaCatalog(
             cfg["data_dir"], cfg.get("database_subdir", "database"), cfg.get("sample_rows", 3)
         )
@@ -56,19 +70,35 @@ class Runner:
             )
             if not model_path:
                 raise ValueError("retriever=embedding requires embedding_model(_en/_zh)")
-            _log(f"loading embedding model {model_path} on {cfg.get('embedding_device', 'cpu')}")
-            self.embedder = LocalEmbedder(
-                model_path,
-                device=cfg.get("embedding_device", "cpu"),
-                batch_size=cfg.get("embedding_batch_size", 32),
-                max_length=cfg.get("embedding_max_length", 512),
-                cache_dir=cfg.get("embedding_cache_dir"),
-            )
+            device = cfg.get("embedding_device", "cpu")
+            _log(f"loading embedding model {model_path} on {device}")
+            try:
+                self.embedder = LocalEmbedder(
+                    model_path,
+                    device=device,
+                    batch_size=cfg.get("embedding_batch_size", 32),
+                    max_length=cfg.get("embedding_max_length", 512),
+                    cache_dir=cfg.get("embedding_cache_dir"),
+                )
+            except Exception as exc:  # noqa: BLE001 - usually CUDA OOM
+                if device != "cpu":
+                    _log(f"embedding model failed on {device} ({exc}); falling back to cpu")
+                    self.embedder = LocalEmbedder(
+                        model_path,
+                        device="cpu",
+                        batch_size=cfg.get("embedding_batch_size", 32),
+                        max_length=cfg.get("embedding_max_length", 512),
+                        cache_dir=cfg.get("embedding_cache_dir"),
+                    )
+                else:
+                    raise
             _log(f"embedding model ready ({self.embedder.slug}, dim={self.embedder.dim})")
         ns = f"icl-{lang}-{self.embedder.slug}" if self.embedder else None
         self.icl = ICLRetriever(train, embedder=self.embedder, namespace=ns)
-        self.guidelines = read_prompt(cfg, "planner_guidelines")
-        self.entity_linking = read_prompt(cfg, "entity_linking")
+        self.guidelines = read_prompt(cfg, "planner_guidelines") if cfg.get("use_guidelines", True) else ""
+        self.entity_linking = (
+            read_prompt(cfg, "entity_linking") if cfg.get("use_entity_linking", True) else ""
+        )
         self._schema_retrievers: Dict[str, SchemaRetriever] = {}
         self._lock = threading.Lock()
 
@@ -89,55 +119,91 @@ class Runner:
         return tables
 
     def _sql_system(
-        self, schema, question: str, db_id: str, sql_tables: List[str]
+        self,
+        schema,
+        question: str,
+        db_id: str,
+        sql_tables: List[str],
+        record_id: Optional[str] = None,
     ) -> tuple[str, List[Dict[str, Any]]]:
         examples = self.icl.retrieve(
-            question, self.cfg["top_k_icl"], prefer_db=db_id
+            question,
+            self.cfg["top_k_icl"],
+            prefer_db=None if self.icl_exclude_db else db_id,
+            exclude_db=db_id if self.icl_exclude_db else None,
+            exclude_id=record_id,
         )
         samples = self.cfg.get("sample_rows", 3)
         schema_text = schema.format_schema(sql_tables, sample_rows=samples)
-        system = compose_sql_system(self.cfg, schema_text, format_icl(examples))
+        compose = (
+            compose_sql_direct_system if self.mode == "direct" else compose_sql_system
+        )
+        system = compose(self.cfg, schema_text, format_icl(examples))
         max_chars = self.cfg.get("max_prompt_chars", 45000)
         while len(system) > max_chars and examples:
             examples = examples[:-1]
-            system = compose_sql_system(self.cfg, schema_text, format_icl(examples))
+            system = compose(self.cfg, schema_text, format_icl(examples))
         if len(system) > max_chars:
             schema_text = schema.format_schema(sql_tables, sample_rows=0)
-            system = compose_sql_system(self.cfg, schema_text, format_icl(examples))
+            system = compose(self.cfg, schema_text, format_icl(examples))
         return system, examples
 
     def process(self, record: Dict[str, Any]) -> Dict[str, Any]:
         db_id = record["db_id"]
         question = record["question"]
+        record_id = record.get("id")
         schema = self.catalog.get(db_id)
         db_file = db_path(self.cfg["data_dir"], db_id, self.cfg.get("database_subdir", "database"))
+        timeout = self.cfg.get("execution_timeout", 30)
 
-        planner_tables = self._tables(db_id, question, self.cfg["top_k_tables_planner"])
-        planner_schema_text = schema.format_schema(
-            planner_tables, sample_rows=self.cfg.get("sample_rows", 3)
-        )
-        planner_system = compose_planner_system(
-            self.cfg, planner_schema_text, self.guidelines, self.entity_linking
-        )
-        max_chars = self.cfg.get("max_prompt_chars", 45000)
-        if len(planner_system) > max_chars:
-            planner_schema_text = schema.format_schema(planner_tables, sample_rows=0)
+        gold = execute(db_file, record["query"], timeout=timeout)
+        gold_has_order = has_outer_order_by(record["query"])
+
+        planner_tables: List[str] = []
+        plans: List[str] = []
+        if self.mode == "direct":
+            plan_variants = [""]
+        else:
+            planner_tables = self._tables(
+                db_id, question, self.cfg["top_k_tables_planner"]
+            )
+            planner_schema_text = schema.format_schema(
+                planner_tables, sample_rows=self.cfg.get("sample_rows", 3)
+            )
             planner_system = compose_planner_system(
                 self.cfg, planner_schema_text, self.guidelines, self.entity_linking
             )
-
-        num_plans = self.cfg.get("num_plans", 1) if self.cfg.get("majority_vote", True) else 1
-        plans = self.planner.generate(
-            planner_system, question, n=num_plans, temperature=self.cfg["temperature_planner"]
-        )
+            max_chars = self.cfg.get("max_prompt_chars", 45000)
+            if len(planner_system) > max_chars:
+                planner_schema_text = schema.format_schema(planner_tables, sample_rows=0)
+                planner_system = compose_planner_system(
+                    self.cfg, planner_schema_text, self.guidelines, self.entity_linking
+                )
+            num_plans = (
+                self.cfg.get("num_plans", 1)
+                if self.cfg.get("majority_vote", True)
+                else 1
+            )
+            plans = self.planner.generate(
+                planner_system,
+                question,
+                n=num_plans,
+                temperature=self.cfg["temperature_planner"],
+            )
+            plan_variants = plans
 
         sql_tables = self._tables(db_id, question, self.cfg["top_k_tables_sql"])
-        sql_system, examples = self._sql_system(schema, question, db_id, sql_tables)
+        sql_system, examples = self._sql_system(
+            schema, question, db_id, sql_tables, record_id
+        )
 
         candidates: List[Dict[str, Any]] = []
-        for plan in plans:
+        for plan in plan_variants:
             try:
-                sql = self.sql_agent.generate(sql_system, question, plan)
+                if self.mode == "direct":
+                    sql = self.sql_agent.generate_direct(sql_system, question)
+                else:
+                    sql = self.sql_agent.generate(sql_system, question, plan)
             except Exception as exc:  # noqa: BLE001
                 candidates.append(
                     {
@@ -147,10 +213,11 @@ class Runner:
                         "error": f"generation failed: {exc}",
                         "result_hash": None,
                         "n_rows": None,
+                        "archer_correct": False,
                     }
                 )
                 continue
-            result = execute(db_file, sql, timeout=self.cfg.get("execution_timeout", 30))
+            result = execute(db_file, sql, timeout=timeout)
             candidates.append(
                 {
                     "plan": plan,
@@ -159,6 +226,11 @@ class Runner:
                     "error": result.error,
                     "result_hash": _sig_hash(result),
                     "n_rows": len(result.rows) if result.ok else None,
+                    "archer_correct": bool(
+                        archer_results_match(gold, result, record["query"])
+                    )
+                    if result.ok
+                    else False,
                 }
             )
 
@@ -180,8 +252,12 @@ class Runner:
             selected = {"sql": "", "valid": False, "error": "no plan generated"}
             selection = "no_plan"
 
-        gold = execute(db_file, record["query"], timeout=self.cfg.get("execution_timeout", 30))
-        pred = execute(db_file, selected.get("sql", ""), timeout=self.cfg.get("execution_timeout", 30))
+        selected_index = next(
+            (i for i, cand in enumerate(candidates) if cand is selected), -1
+        )
+        selected_plan = selected.get("plan", "") if selected_index >= 0 else ""
+
+        pred = execute(db_file, selected.get("sql", ""), timeout=timeout)
 
         out = {
             "id": record["id"],
@@ -192,18 +268,23 @@ class Runner:
             "gold_sql": record["query"],
             "reasoning_type": record.get("reasoning_type", ""),
             "commonsense_knowledge": record.get("commonsense_knowledge", ""),
+            "mode": self.mode,
             "planner_tables": planner_tables,
             "sql_tables": sql_tables,
             "icl_ids": [ex.get("id") for ex in examples],
             "plans": plans,
             "candidates": candidates,
             "selected_sql": selected.get("sql", ""),
+            "selected_plan": selected_plan,
+            "selected_index": selected_index,
             "selection": selection,
             "vote_counts": vote_counts,
+            "gold_has_order_by": gold_has_order,
             "exec": {
                 "va": bool(pred.ok),
                 "ex": bool(results_match(gold, pred, ordered=False)),
                 "ex_ordered": bool(results_match(gold, pred, ordered=True)),
+                "ex_archer": bool(archer_results_match(gold, pred, record["query"])),
                 "gold_ok": bool(gold.ok),
                 "gold_error": gold.error,
                 "pred_error": pred.error,
@@ -298,7 +379,13 @@ def run(
                         "candidates": [],
                         "selection": "error",
                         "error": str(exc),
-                        "exec": {"va": False, "ex": False, "ex_ordered": False, "gold_ok": False},
+                        "exec": {
+                            "va": False,
+                            "ex": False,
+                            "ex_ordered": False,
+                            "ex_archer": False,
+                            "gold_ok": False,
+                        },
                     }
                 with lock:
                     out_fh.write(json.dumps(result, ensure_ascii=False) + "\n")
@@ -310,8 +397,9 @@ def run(
                     f"({time.time() - t0:.0f}s)"
                 )
 
-    all_records = [json.loads(line) for line in open(pred_path, encoding="utf-8") if line.strip()]
-    all_records.sort(key=lambda r: r["id"])
+    all_records = dedupe_records(
+        json.loads(line) for line in open(pred_path, encoding="utf-8") if line.strip()
+    )
     tmp = pred_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         for rec in all_records:
@@ -331,7 +419,9 @@ def _write_markdown(path: str, lang: str, split: str, metrics: Dict[str, Any]) -
         f"# OraPlan-SQL reproduction: {lang}/{split}",
         "",
         f"- Questions: {o['n']}",
-        f"- Execution accuracy (EX): **{o['ex']}%** ({o['ex_count']}/{o['n']})",
+        f"- Archer EX: **{o.get('ex_archer', o['ex'])}%** "
+        f"({o.get('ex_archer_count', o['ex_count'])}/{o['n']})",
+        f"- Legacy positional EX: {o['ex']}% ({o['ex_count']}/{o['n']})",
         f"- Ordered EX: {o['ex_ordered']}%",
         f"- SQL validity (VA): **{o['va']}%** ({o['va_count']}/{o['n']})",
         "",
